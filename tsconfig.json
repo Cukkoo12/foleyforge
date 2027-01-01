@@ -1,4 +1,14 @@
 {
+  // Vercel compiles api/ with these options. Imports name .ts files so that Node can run
+  // the same code directly; the output has to point at the compiled .js files instead.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "rewriteRelativeImportExtensions": true,
+    "strict": true,
+    "skipLibCheck": true
+  },
   "files": [],
   "references": [
     {

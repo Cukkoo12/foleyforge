@@ -5,22 +5,12 @@ import { STARTER_PRESETS } from './presets/starterPresets';
 import { livePlayer } from './engine/player';
 import { type Take, createTakes } from './engine/variation';
 import { downloadPatchAsWav, renderTake, toAudioBuffer } from './engine/takeAudio';
-import { generateSoundPatch } from './api/geminiSfx';
+import { requestSound } from './api/client';
+import { DEFAULT_MODEL, MODELS } from './models';
 import { WaveformCanvas } from './components/WaveformCanvas';
 import { TakeCard } from './components/TakeCard';
 import { AdvancedMixer } from './components/AdvancedMixer';
-
-const MODELS = [
-  'gemini-4-helium',
-  'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-3.5-flash',
-  'gemini-3.5-flash-lite',
-];
-
-// Vite inlines VITE_* values into the bundle, so the .env key is read in dev only:
-// a production build must never carry it.
-const DEV_API_KEY: string = import.meta.env.DEV ? (import.meta.env.VITE_GEMINI_API_KEY ?? '') : '';
+import { AgentSetup } from './components/AgentSetup';
 
 export default function App() {
   const [takes, setTakes] = useState<Take[]>(() => createTakes(STARTER_PRESETS[0]));
@@ -33,10 +23,8 @@ export default function App() {
   const [isGenerating, setIsGenerating] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [volume, setVolume] = useState(0.8);
-  const [apiKey, setApiKey] = useState(() => sessionStorage.getItem('ff_api_key') || DEV_API_KEY);
-  const [model, setModel] = useState<string>(
-    () => sessionStorage.getItem('ff_model') || import.meta.env.VITE_GEMINI_MODEL || MODELS[0]
-  );
+  const [apiKey, setApiKey] = useState(() => sessionStorage.getItem('ff_api_key') ?? '');
+  const [model, setModel] = useState(() => sessionStorage.getItem('ff_model') ?? DEFAULT_MODEL);
 
   const playRequest = useRef(0);
   const generation = useRef<AbortController | null>(null);
@@ -89,12 +77,11 @@ export default function App() {
     setIsGenerating(true);
 
     try {
-      const result = await generateSoundPatch({
+      const result = await requestSound({
         apiKey,
         model,
         prompt: prompt.trim(),
-        currentPatch: selected.patch,
-        refineMode,
+        refine: refineMode ? selected.patch : undefined,
         signal: controller.signal,
         onStatus: setStatus,
       });
@@ -148,6 +135,7 @@ export default function App() {
           <button type="button" className="btn" onClick={stop} disabled={!playingId}>
             <Square size={15} /> Stop
           </button>
+          <AgentSetup />
           <button
             type="button"
             className={`btn btn-ghost ${showSettings ? 'active' : ''}`}
@@ -163,11 +151,11 @@ export default function App() {
         <section className="settings-panel">
           <div className="settings-row">
             <label>
-              <span>Gemini API key (kept in this browser tab only)</span>
+              <span>Your own Gemini API key (optional, kept in this browser tab only)</span>
               <input
                 type="password"
                 autoComplete="off"
-                placeholder="Paste your key from Google AI Studio"
+                placeholder="Leave empty to use the shared server key"
                 value={apiKey}
                 onChange={(e) => saveSettings(e.target.value, model)}
               />
@@ -175,7 +163,7 @@ export default function App() {
             <label>
               <span>Preferred model (others are used if it is busy)</span>
               <select value={model} onChange={(e) => saveSettings(apiKey, e.target.value)}>
-                {Array.from(new Set([...MODELS, model])).map((m) => (
+                {MODELS.map((m) => (
                   <option key={m} value={m}>{m}</option>
                 ))}
               </select>

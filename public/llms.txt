@@ -1,0 +1,51 @@
+# FoleyForge
+
+> Turns a text description into a sound effect: a 44.1 kHz stereo WAV and an editable JSON recipe. Gemini designs the recipe; a seeded engine renders it, so the same recipe always gives the same file.
+
+Two ways to use it: the HTTP API on this site (no key needed) or the MCP server from the repository, which writes .wav files straight into a project.
+
+## HTTP API
+
+`POST /api/sfx` with a JSON body:
+
+- `prompt` (string, up to 500 characters): what should be heard, in English. Name the object, material, action and space.
+- `duration` (number, 0.1-8, optional): wanted length in seconds. A target, not a guarantee.
+- `style` (string, optional): overall direction, such as "8-bit arcade" or "muffled, from the next room".
+- `patch` (object, optional): a recipe from an earlier answer.
+- `format` ("json" or "wav", default "json").
+- `model` (string, optional): gemini-3.5-flash-lite (default), gemini-3.5-flash, gemini-3.8-flash, gemini-4-helium or gemini-4-hydrogen. Busy models fall back to others.
+
+What you send decides what happens:
+
+- `prompt` alone designs a new sound.
+- `prompt` and `patch` change that sound and leave the rest as it was.
+- `patch` alone with `"format": "wav"` renders it without calling Gemini.
+
+Answers:
+
+- json: `{"patch": {...}, "model": "...", "elapsedMs": 2100}`
+- wav: the audio file, with the seed in the `X-FoleyForge-Seed` header. The recipe is not included, so ask for json first if you want to refine the sound later.
+- errors: `{"error": "..."}`. 400 invalid request, 429 too many requests (wait `Retry-After` seconds), 502 or 503 Gemini problem (try again).
+
+Example:
+
+    curl -X POST <this site>/api/sfx -H "Content-Type: application/json" \
+      -d '{"prompt": "heavy wooden door slam", "duration": 1.5, "format": "wav"}' -o door_slam.wav
+
+## MCP server
+
+Clone the repository, run `npm install`, and register this stdio server (Node 22.18 or newer):
+
+    {"mcpServers": {"foleyforge": {"command": "node", "args": ["/path/to/foleyforge/mcp/server.ts"], "env": {"GEMINI_API_KEY": "your key"}}}}
+
+- `generate_sfx(prompt, outputPath, style?, duration?)`: designs a sound and writes the WAV. Returns file, seconds, seed, model and recipe.
+- `refine_sfx(patchJson, instruction, outputPath)`: changes an earlier sound. `patchJson` is the recipe as a JSON string.
+- `list_textures()`: lists the real recordings that sounds can be built on.
+
+## Recipe
+
+`{name, description, seed, master: {gain, drive, sub, reverbMix, reverbDecay}, layers: [...]}` with up to 8 layers. Each layer has an `engine`: impact, modal, granular, friction, whoosh, synth or texture (a real recording). Missing or out-of-range values are repaired, so small hand edits are safe.
+
+## Rights
+
+Generated sounds are yours to use. The recordings inside are CC0, by Joseph Sardin (BigSoundBank.com).

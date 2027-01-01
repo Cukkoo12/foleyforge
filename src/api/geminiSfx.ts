@@ -5,6 +5,8 @@ import { randomSeed } from '../core/rng.ts';
 
 const FALLBACK_MODELS = ['gemini-4-helium', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
 const MODEL_TIMEOUT_MS = 12000;
+/** How long a model may think before the next one is started alongside it. */
+const HEDGE_AFTER_MS = 5000;
 
 const ACOUSTIC_ANGLES = [
   'close-mic studio foley with crisp physical transient',
@@ -87,8 +89,12 @@ export interface GenerateSfxOptions {
   apiKey: string;
   model: string;
   prompt: string;
-  currentPatch?: SoundPatch | null;
-  refineMode?: boolean;
+  /** Patch to change; leave out to design a new sound. */
+  refine?: SoundPatch;
+  /** Extra direction such as "8-bit" or "muffled, next room". */
+  style?: string;
+  /** Wanted length in seconds; the model aims for it but may miss. */
+  seconds?: number;
   signal?: AbortSignal;
   onStatus?: (message: string) => void;
 }
@@ -97,6 +103,17 @@ export interface GenerateSfxResult {
   patch: SoundPatch;
   model: string;
   elapsedMs: number;
+}
+
+export class GenerationError extends Error {
+  /** HTTP status the API should answer with. */
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'GenerationError';
+    this.status = status;
+  }
 }
 
 interface ModelFailure {
@@ -126,7 +143,7 @@ async function requestPatch(
   ai: GoogleGenAI,
   model: string,
   contents: string,
-  signal?: AbortSignal
+  signal: AbortSignal
 ): Promise<SoundPatch> {
   const timeout = AbortSignal.timeout(MODEL_TIMEOUT_MS);
   const response = await ai.models.generateContent({
@@ -138,7 +155,7 @@ async function requestPatch(
       temperature: 0.88,
       maxOutputTokens: 4096,
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      abortSignal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      abortSignal: AbortSignal.any([signal, timeout]),
     },
   });
 
@@ -154,38 +171,92 @@ async function requestPatch(
   return patch;
 }
 
+/**
+ * Asks the models in order and takes the first usable answer. The next model starts when
+ * one fails, or joins in when one is slow, so a single busy model costs seconds at most.
+ */
+function firstAnswer(
+  queue: string[],
+  ask: (model: string, signal: AbortSignal) => Promise<SoundPatch>,
+  signal?: AbortSignal,
+  onStatus?: (message: string) => void
+): Promise<{ patch: SoundPatch; model: string }> {
+  const done = new AbortController();
+  const combined = signal ? AbortSignal.any([signal, done.signal]) : done.signal;
+  const failures: string[] = [];
+  let next = 0;
+  let running = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const answer = new Promise<{ patch: SoundPatch; model: string }>((resolve, reject) => {
+    const startNext = () => {
+      clearTimeout(timer);
+      if (next === queue.length) {
+        if (running > 0) return;
+        const message = `No Gemini model answered (${failures.join('; ')}). Try again in a moment.`;
+        reject(new GenerationError(message, 503));
+        return;
+      }
+      const model = queue[next++];
+      running++;
+      const reason = failures[failures.length - 1] ?? `${queue[0]} is slow`;
+      onStatus?.(next === 1 ? `Designing layers with ${model}…` : `${reason}. Trying ${model}…`);
+      timer = setTimeout(startNext, HEDGE_AFTER_MS);
+
+      ask(model, combined).then(
+        (patch) => resolve({ patch, model }),
+        (err: unknown) => {
+          running--;
+          if (done.signal.aborted) return;
+          if (signal?.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          console.warn(`[FoleyForge] ${model} failed:`, err);
+          const { reason, fatal } = describeFailure(err);
+          if (fatal) reject(new GenerationError(`Gemini: ${reason}.`, 502));
+          failures.push(`${model} ${reason}`);
+          if (!fatal) startNext();
+        }
+      );
+    };
+    startNext();
+  });
+
+  return answer.finally(() => {
+    clearTimeout(timer);
+    done.abort();
+  });
+}
+
 export async function generateSoundPatch(options: GenerateSfxOptions): Promise<GenerateSfxResult> {
-  const { apiKey, model, prompt, currentPatch, refineMode, signal, onStatus } = options;
-  if (!apiKey.trim()) throw new Error('Add your Gemini API key under API / Model to generate sounds.');
+  const { apiKey, model, prompt, refine, style, seconds, signal, onStatus } = options;
+  if (!apiKey.trim()) throw new GenerationError('The Gemini API key is missing.', 500);
 
   const ai = new GoogleGenAI({ apiKey: apiKey.trim() });
-  const refining = refineMode && currentPatch ? currentPatch : null;
   // Keeping the seed while refining means only the requested change is heard.
-  const seed = refining ? refining.seed : randomSeed();
+  const seed = refine ? refine.seed : randomSeed();
   const angle = ACOUSTIC_ANGLES[Math.floor(Math.random() * ACOUSTIC_ANGLES.length)];
 
-  const contents = refining
-    ? `Refine this FoleyForge patch according to: "${prompt}". Keep everything the request does not affect.\nCurrent JSON:\n${JSON.stringify(refining)}`
-    : `Create a realistic layered physical foley sound patch for: "${prompt}"\nUnique Seed: ${seed}\nAcoustic Direction: ${angle}\nAvoid simple beeps unless explicitly requested.`;
+  const contents = [
+    refine
+      ? `Refine this FoleyForge patch according to: "${prompt}". Keep everything the request does not affect.\nCurrent JSON:\n${JSON.stringify(refine)}`
+      : `Create a realistic layered physical foley sound patch for: "${prompt}"\nUnique Seed: ${seed}\nAcoustic Direction: ${angle}\nAvoid simple beeps unless explicitly requested.`,
+    style && `Style: ${style}`,
+    seconds &&
+      `Target length: ${seconds} seconds including the reverb tail. For every layer keep startTime + attack + hold + decay + release within it, and choose a short reverbDecay if the sound is short.`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
-  const queue = Array.from(new Set([model.trim(), ...FALLBACK_MODELS].filter(Boolean)));
+  const models = Array.from(new Set([model.trim(), ...FALLBACK_MODELS].filter(Boolean)));
   const startedAt = performance.now();
-  const failures: string[] = [];
-
-  for (const candidate of queue) {
-    const previous = failures[failures.length - 1];
-    onStatus?.(previous ? `${previous}. Trying ${candidate}…` : `Designing layers with ${candidate}…`);
-    try {
-      const patch = await requestPatch(ai, candidate, contents, signal);
-      return { patch: { ...patch, seed }, model: candidate, elapsedMs: performance.now() - startedAt };
-    } catch (err) {
-      signal?.throwIfAborted();
-      console.warn(`[FoleyForge] ${candidate} failed:`, err);
-      const { reason, fatal } = describeFailure(err);
-      if (fatal) throw new Error(`Gemini: ${reason}. Check it under API / Model.`);
-      failures.push(`${candidate} ${reason}`);
-    }
-  }
-
-  throw new Error(`No Gemini model answered (${failures.join('; ')}). Try again in a moment.`);
+  // Overload often lasts seconds, so the preferred model gets one more chance at the end.
+  const answer = await firstAnswer(
+    [...models, models[0]],
+    (candidate, abort) => requestPatch(ai, candidate, contents, abort),
+    signal,
+    onStatus
+  );
+  return { patch: { ...answer.patch, seed }, model: answer.model, elapsedMs: performance.now() - startedAt };
 }

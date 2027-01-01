@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { Check, Copy } from 'lucide-react';
 import { type MasterSection, type SoundPatch } from '../schema/soundSchema';
+import { buildJsSnippet } from '../engine/jsSnippet';
+import { CopyButton } from './CopyButton';
 import { LayerEditor } from './LayerEditor';
 
 interface AdvancedMixerProps {
@@ -30,12 +31,10 @@ const MASTER_SLIDERS: {
 
 export function AdvancedMixer({ title, patch, onChange }: AdvancedMixerProps) {
   const [showJson, setShowJson] = useState(false);
-  const [copied, setCopied] = useState(false);
 
-  const copyJson = async () => {
-    await navigator.clipboard.writeText(JSON.stringify(patch, null, 2));
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
+  const jsCode = async () => {
+    const { default: engineSource } = await import('virtual:engine-source');
+    return buildJsSnippet(patch, engineSource, new URL('/textures/', window.location.href).href);
   };
 
   return (
@@ -77,9 +76,8 @@ export function AdvancedMixer({ title, patch, onChange }: AdvancedMixerProps) {
         <button type="button" className="btn" aria-expanded={showJson} onClick={() => setShowJson((v) => !v)}>
           {showJson ? 'Hide JSON' : 'View JSON'}
         </button>
-        <button type="button" className="btn" onClick={() => void copyJson()}>
-          {copied ? <Check size={15} /> : <Copy size={15} />} {copied ? 'Copied' : 'Copy JSON'}
-        </button>
+        <CopyButton label="Copy JSON" getText={() => JSON.stringify(patch, null, 2)} />
+        <CopyButton label="Copy Web Audio JS Code" getText={jsCode} />
       </div>
       {showJson && (
         <section className="json-panel">
